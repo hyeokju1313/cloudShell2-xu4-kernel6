@@ -1,0 +1,14 @@
+[Unit]
+Description=CloudShell2 case fan control (I2C 0x60)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/cloudshell2-fan-i2c
+Restart=on-failure
+RestartSec=5
+# On stop, leave the fan ON as a thermal safety net (the script also does this).
+ExecStopPost=/bin/sh -c 'b=$(i2cdetect -l 2>/dev/null | grep -oE "^i2c-[0-9]+" | grep -oE "[0-9]+" | while read n; do i2cdetect -y "$n" 2>/dev/null | grep -qE "^60:.* 60" && echo "$n" && break; done); [ -n "$b" ] && i2cset -y "$b" 0x60 0x05 0x00 || true'
+
+[Install]
+WantedBy=multi-user.target

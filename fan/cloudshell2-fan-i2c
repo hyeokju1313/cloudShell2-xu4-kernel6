@@ -1,0 +1,81 @@
+#!/bin/bash
+# cloudshell2-fan-i2c — CloudShell2 case-fan control for Odroid XU4 on kernel 6.x
+#
+# The CloudShell2 CASE fan is driven by an I2C fan controller (NOT the SoC
+# pwm-fan). From Hardkernel's official cloudshell2-fan package:
+#     i2c addr 0x60, register 0x05:   0x00 = fan ON,   0x05 = fan OFF
+#
+# This script auto-detects which /dev/i2c-N bus the 0x60 controller is on, then
+# drives the fan ON/OFF by SoC temperature with hysteresis (quieter than the
+# stock "always on"). Set ALWAYS_ON=1 in the config for the stock behavior.
+#
+# Requires: i2c-tools (i2cdetect, i2cset). The i2c bus must be enabled
+# (Armbian XU4: cs2enable=true in boot.ini enables the i2c overlays).
+
+set -u
+
+ADDR=0x60
+REG=0x05
+VAL_ON=0x00
+VAL_OFF=0x05
+
+# ---- defaults (override in /etc/cloudshell2-fan.conf) ----
+ON_TEMP=60       # fan ON  at/above this SoC temperature (C)
+OFF_TEMP=50      # fan OFF below this temperature (C)  -> hysteresis gap
+INTERVAL=5       # seconds between temperature checks
+BUS=""           # i2c bus number; empty = auto-detect the bus holding 0x60
+ALWAYS_ON=0      # 1 = ignore temperature, keep fan on (stock Hardkernel behavior)
+
+CONF=/etc/cloudshell2-fan.conf
+[ -f "$CONF" ] && . "$CONF"
+
+log(){ echo "[cloudshell2-fan] $*"; }
+
+detect_bus(){
+	local b
+	for b in $(i2cdetect -l 2>/dev/null | grep -oE '^i2c-[0-9]+' | grep -oE '[0-9]+' | sort -n); do
+		# 0x60 row shows "60" when the controller answers on this bus
+		if i2cdetect -y "$b" 2>/dev/null | grep -E '^60:' | grep -qiE '(^| )60( |$)|UU'; then
+			echo "$b"; return 0
+		fi
+	done
+	return 1
+}
+
+fan(){ i2cset -y "$BUS" "$ADDR" "$REG" "$1" 2>/dev/null; }
+
+max_temp_c(){
+	local m=0 t z
+	for z in /sys/class/thermal/thermal_zone*/temp; do
+		[ -r "$z" ] || continue
+		t=$(cat "$z" 2>/dev/null) || continue
+		[ "$t" -gt "$m" ] && m=$t
+	done
+	echo $(( m / 1000 ))
+}
+
+# resolve the i2c bus
+if [ -z "$BUS" ]; then
+	BUS=$(detect_bus) || { log "ERROR: 0x60 fan controller not found on any i2c bus (is the i2c overlay enabled / CloudShell2 connected?)"; exit 1; }
+fi
+log "i2c-$BUS, controller $ADDR reg $REG (ON=$VAL_ON OFF=$VAL_OFF)"
+
+# leave the fan ON if we are stopped/killed, as a thermal safety net
+cleanup(){ log "exiting -> fan ON (safety)"; fan "$VAL_ON"; exit 0; }
+trap cleanup TERM INT
+
+if [ "$ALWAYS_ON" = "1" ]; then
+	log "ALWAYS_ON: fan on"
+	fan "$VAL_ON"
+	while sleep "$INTERVAL"; do fan "$VAL_ON"; done   # re-assert; keeps service active
+fi
+
+log "curve: ON>=${ON_TEMP}C OFF<${OFF_TEMP}C every ${INTERVAL}s"
+state=off
+fan "$VAL_OFF"
+while true; do
+	t=$(max_temp_c)
+	if [ "$state" = off ] && [ "$t" -ge "$ON_TEMP" ]; then fan "$VAL_ON";  state=on;  log "temp ${t}C -> ON"; fi
+	if [ "$state" = on  ] && [ "$t" -lt "$OFF_TEMP" ]; then fan "$VAL_OFF"; state=off; log "temp ${t}C -> OFF"; fi
+	sleep "$INTERVAL"
+done
